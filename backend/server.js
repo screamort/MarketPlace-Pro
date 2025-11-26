@@ -9,12 +9,62 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const WebSocket = require('ws');
+const nodemailer = require('nodemailer');
 
 const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'leboncoin_secret_key';
+
+// Email configuration
+const emailConfig = {
+  enabled: process.env.EMAIL_ENABLED === 'true',
+  host: process.env.EMAIL_HOST || 'smtp.gmail.com',
+  port: parseInt(process.env.EMAIL_PORT || '587'),
+  secure: process.env.EMAIL_SECURE === 'true',
+  auth: {
+    user: process.env.EMAIL_USER,
+    pass: process.env.EMAIL_PASS
+  },
+  from: process.env.EMAIL_FROM || 'MarketPlace Pro <noreply@marketplace.com>'
+};
+
+// Create email transporter
+let emailTransporter = null;
+if (emailConfig.enabled && emailConfig.auth.user && emailConfig.auth.pass) {
+  emailTransporter = nodemailer.createTransport({
+    host: emailConfig.host,
+    port: emailConfig.port,
+    secure: emailConfig.secure,
+    auth: emailConfig.auth
+  });
+  console.log('Email notifications enabled');
+} else {
+  console.log('Email notifications disabled (set EMAIL_ENABLED=true and configure EMAIL_* env vars)');
+}
+
+// Email helper function
+async function sendEmail(to, subject, html) {
+  if (!emailTransporter) {
+    console.log('Email not sent (transporter not configured):', { to, subject });
+    return false;
+  }
+  
+  try {
+    await emailTransporter.sendMail({
+      from: emailConfig.from,
+      to,
+      subject,
+      html
+    });
+    console.log('Email sent successfully to:', to);
+    return true;
+  } catch (error) {
+    console.error('Error sending email:', error.message);
+    return false;
+  }
+}
 
 // Store connected clients with their user IDs
 const clients = new Map();
@@ -108,7 +158,10 @@ const initDatabase = async () => {
         city VARCHAR(100),
         image_url TEXT,
         images TEXT[],
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP,
+        is_expired BOOLEAN DEFAULT FALSE,
+        renewed_at TIMESTAMP
       )
     `);
 
@@ -139,6 +192,18 @@ const initDatabase = async () => {
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
                       WHERE table_name='ads' AND column_name='city') THEN
           ALTER TABLE ads ADD COLUMN city VARCHAR(100);
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                      WHERE table_name='ads' AND column_name='expires_at') THEN
+          ALTER TABLE ads ADD COLUMN expires_at TIMESTAMP;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                      WHERE table_name='ads' AND column_name='is_expired') THEN
+          ALTER TABLE ads ADD COLUMN is_expired BOOLEAN DEFAULT FALSE;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                      WHERE table_name='ads' AND column_name='renewed_at') THEN
+          ALTER TABLE ads ADD COLUMN renewed_at TIMESTAMP;
         END IF;
       END $$;
     `);
@@ -502,14 +567,20 @@ app.post('/api/ads', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Title is required' });
     }
 
+    // Set expiration date (60 days from now by default)
+    const expirationDays = parseInt(process.env.AD_EXPIRATION_DAYS || '60');
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + expirationDays);
+
     const result = await pool.query(
-      'INSERT INTO ads (user_id, title, description, price, category, subcategory, location, department, postal_code, city, image_url, images) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *',
-      [req.user.id, title, description, price, category, subcategory, location, department, postal_code, city, image_url, images || []]
+      'INSERT INTO ads (user_id, title, description, price, category, subcategory, location, department, postal_code, city, image_url, images, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *',
+      [req.user.id, title, description, price, category, subcategory, location, department, postal_code, city, image_url, images || [], expiresAt]
     );
     
     const ad = result.rows[0];
     res.status(201).json({ ad });
   } catch (err) {
+    console.error('Error creating ad:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -579,19 +650,57 @@ app.delete('/api/ads/:id', authenticateToken, async (req, res) => {
   }
 });
 
+// Renew an ad (extend expiration)
+app.post('/api/ads/:id/renew', authenticateToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    
+    // Check if the ad belongs to the user
+    const checkResult = await pool.query('SELECT * FROM ads WHERE id = $1', [id]);
+    if (checkResult.rows.length === 0) {
+      return res.status(404).json({ error: 'Ad not found' });
+    }
+    if (checkResult.rows[0].user_id !== req.user.id) {
+      return res.status(403).json({ error: 'You can only renew your own ads' });
+    }
+
+    // Extend expiration by configured days (default 60)
+    const expirationDays = parseInt(process.env.AD_EXPIRATION_DAYS || '60');
+    const newExpiresAt = new Date();
+    newExpiresAt.setDate(newExpiresAt.getDate() + expirationDays);
+
+    const result = await pool.query(
+      'UPDATE ads SET expires_at = $1, renewed_at = NOW() WHERE id = $2 RETURNING *',
+      [newExpiresAt, id]
+    );
+    
+    const ad = result.rows[0];
+    res.json({ ad, message: 'Ad renewed successfully' });
+  } catch (err) {
+    console.error('Error renewing ad:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 // Get all ads with advanced filters
 app.get('/api/ads', async (req, res) => {
   try {
-    const { category, location, search, sort, minPrice, maxPrice, department, city } = req.query;
+    const { category, location, search, sort, minPrice, maxPrice, department, city, includeExpired } = req.query;
     
     let query = `
-      SELECT ads.*, users.username as seller_name 
+      SELECT ads.*, users.username as seller_name,
+             CASE WHEN ads.expires_at < NOW() THEN TRUE ELSE FALSE END as is_expired
       FROM ads 
       JOIN users ON ads.user_id = users.id
     `;
     
     const params = [];
     const conditions = [];
+    
+    // By default, exclude expired ads unless explicitly requested
+    if (includeExpired !== 'true') {
+      conditions.push('(ads.expires_at IS NULL OR ads.expires_at >= NOW())');
+    }
     
     if (category) {
       conditions.push(`category = $${params.length + 1}`);
@@ -784,6 +893,33 @@ app.post('/api/messages', authenticateToken, async (req, res) => {
     
     const message = result.rows[0];
     
+    // Get receiver info and ad details for email notification
+    const receiverResult = await pool.query('SELECT username, email FROM users WHERE id = $1', [receiver_id]);
+    const adResult = await pool.query('SELECT title FROM ads WHERE id = $1', [ad_id]);
+    const senderResult = await pool.query('SELECT username FROM users WHERE id = $1', [req.user.id]);
+    
+    if (receiverResult.rows.length > 0 && adResult.rows.length > 0) {
+      const receiver = receiverResult.rows[0];
+      const ad = adResult.rows[0];
+      const sender = senderResult.rows[0];
+      
+      // Send email notification
+      const emailHtml = `
+        <h2>Nouveau message sur MarketPlace Pro</h2>
+        <p>Bonjour ${receiver.username},</p>
+        <p>Vous avez reçu un nouveau message de <strong>${sender.username}</strong> concernant votre annonce :</p>
+        <h3>${ad.title}</h3>
+        <blockquote style="border-left: 3px solid #667eea; padding-left: 15px; color: #555;">
+          ${content}
+        </blockquote>
+        <p><a href="http://localhost/messages" style="background: #667eea; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px; display: inline-block;">Voir le message</a></p>
+        <hr>
+        <p style="color: #999; font-size: 12px;">Vous recevez cet email car vous avez une annonce sur MarketPlace Pro.</p>
+      `;
+      
+      sendEmail(receiver.email, `Nouveau message de ${sender.username}`, emailHtml);
+    }
+    
     // Broadcast new message via WebSocket
     broadcastMessageUpdate('message_created', { 
       messageId: message.id, 
@@ -794,6 +930,7 @@ app.post('/api/messages', authenticateToken, async (req, res) => {
     
     res.status(201).json({ message });
   } catch (err) {
+    console.error('Error sending message:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
 });
@@ -1263,16 +1400,37 @@ app.put('/api/reports/:id', authenticateToken, requireAdmin, async (req, res) =>
       return res.status(400).json({ error: 'Invalid status' });
     }
     
+    // Get the report first to check if it has a reported_ad_id
+    const reportCheck = await pool.query('SELECT * FROM reports WHERE id = $1', [id]);
+    
+    if (reportCheck.rows.length === 0) {
+      return res.status(404).json({ error: 'Report not found' });
+    }
+    
+    const report = reportCheck.rows[0];
+    
+    // Update the report status
     const result = await pool.query(
       'UPDATE reports SET status = $1, resolved_at = CURRENT_TIMESTAMP, resolved_by = $2 WHERE id = $3 RETURNING *',
       [status, req.user.id, id]
     );
     
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Report not found' });
+    // If status is 'resolved' and there's a reported ad, delete the ad
+    if (status === 'resolved' && report.reported_ad_id) {
+      // First delete all associated messages
+      await pool.query('DELETE FROM messages WHERE ad_id = $1', [report.reported_ad_id]);
+      // Then delete the ad
+      await pool.query('DELETE FROM ads WHERE id = $1', [report.reported_ad_id]);
+      console.log(`Ad ${report.reported_ad_id} and associated messages deleted due to resolved report ${id}`);
     }
     
-    res.json({ report: result.rows[0], message: 'Report updated successfully' });
+    res.json({ 
+      report: result.rows[0], 
+      message: status === 'resolved' && report.reported_ad_id 
+        ? 'Report resolved and ad deleted successfully' 
+        : 'Report updated successfully',
+      adDeleted: status === 'resolved' && report.reported_ad_id ? true : false
+    });
   } catch (err) {
     console.error('Error updating report:', err);
     res.status(500).json({ error: 'Internal server error' });

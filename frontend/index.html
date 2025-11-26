@@ -808,8 +808,8 @@
             <div class="card">
                 <h2>Bienvenue sur MarketPlace Pro</h2>
                 <p>Plateforme de vente de biens entre particuliers.</p>
-                <div id="ads-by-category"></div>
             </div>
+            <div id="ads-by-category"></div>
         </div>
 
         <div id="view-login" style="display:none;">
@@ -1460,7 +1460,13 @@
         // Ads rendering
         async function loadAds() {
             const container = document.getElementById('ads-by-category');
+            if (!container) {
+                console.error('Container ads-by-category not found!');
+                return;
+            }
+            
             container.innerHTML = '<div class="card">Chargement des annonces...</div>';
+            
             try {
                 const data = await api('/ads');
                 
@@ -1508,26 +1514,25 @@
                     const grid = document.createElement('div');
                     grid.className = 'ad-grid';
                     
-                    adsByCategory[category].forEach(async ad => {
+                    adsByCategory[category].forEach(ad => {
                         const card = document.createElement('div');
                         card.className = 'ad-card';
                         card.style.position = 'relative';
                         card.dataset.adId = ad.id;
                         
-                        // Check if ad is favorited
-                        const isFavorited = await checkIfFavorited(ad.id);
-                        const favoriteBtn = isFavorited ? '❤️' : '🤍';
-                        const favClass = isFavorited ? 'active' : '';
+                        // Check if ad is expired
+                        const isExpired = ad.expires_at && new Date(ad.expires_at) < new Date();
+                        const daysUntilExpiry = ad.expires_at ? Math.ceil((new Date(ad.expires_at) - new Date()) / (1000 * 60 * 60 * 24)) : null;
                         
                         // Handle multi-images
                         let imageUrl = null;
                         if (ad.images && ad.images.length > 0) {
-                            imageUrl = ad.images[0].startsWith('/') ? window.location.origin + ad.images[0] : ad.images[0];
+                            imageUrl = ad.images[0].startsWith('/') ? ad.images[0] : ad.images[0];
                         } else if (ad.image_url) {
-                            imageUrl = ad.image_url.startsWith('/') ? window.location.origin + ad.image_url : ad.image_url;
+                            imageUrl = ad.image_url.startsWith('/') ? ad.image_url : ad.image_url;
                         }
                         const imageHtml = imageUrl
-                            ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
+                            ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;${isExpired ? 'opacity:0.5;filter:grayscale(100%);' : ''}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
                             : `<div class="ad-image"><span>Pas d'image</span></div>`;
                         
                         let locationText = ad.city || ad.location || 'Non spécifiée';
@@ -1535,11 +1540,20 @@
                             locationText = `${ad.postal_code} ${ad.city}`;
                         }
                         
+                        // Expiration badge
+                        let expirationBadge = '';
+                        if (isExpired) {
+                            expirationBadge = '<div style="position:absolute;top:10px;right:10px;background:#ef4444;color:white;padding:0.25rem 0.75rem;border-radius:20px;font-size:0.75rem;font-weight:bold;z-index:1;">⏰ Expirée</div>';
+                        } else if (daysUntilExpiry !== null && daysUntilExpiry <= 7) {
+                            expirationBadge = `<div style="position:absolute;top:10px;right:10px;background:#f59e0b;color:white;padding:0.25rem 0.75rem;border-radius:20px;font-size:0.75rem;font-weight:bold;z-index:1;">⏳ ${daysUntilExpiry}j restant${daysUntilExpiry > 1 ? 's' : ''}</div>`;
+                        }
+                        
                         card.innerHTML = `
-                            <button class="favorite-btn ${favClass}" onclick="toggleFavorite(${ad.id}, event)">${favoriteBtn}</button>
+                            <button class="favorite-btn" onclick="toggleFavorite(${ad.id}, event)" data-ad-id="${ad.id}">🤍</button>
+                            ${expirationBadge}
                             ${imageHtml}
-                            <div class="ad-details">
-                                <h3>${escapeHtml(ad.title)}</h3>
+                            <div class="ad-details"${isExpired ? ' style="opacity:0.7;"' : ''}>
+                                <h3>${escapeHtml(ad.title)}${isExpired ? ' <span style="color:#ef4444;font-size:0.9rem;">(Expirée)</span>' : ''}</h3>
                                 <p>${escapeHtml((ad.description || '').substring(0, 100))}${(ad.description || '').length > 100 ? '...' : ''}</p>
                                 <div class="ad-price">${ad.price ? `${ad.price} €` : 'Prix non précisé'}</div>
                                 <p><small>📍 ${escapeHtml(locationText)}</small></p>
@@ -1554,15 +1568,30 @@
                         });
                         
                         grid.appendChild(card);
+                        
+                        // Check favorite status asynchronously after adding to DOM
+                        if (token && currentUser) {
+                            checkIfFavorited(ad.id).then(isFavorited => {
+                                const favBtn = card.querySelector('.favorite-btn');
+                                if (favBtn) {
+                                    favBtn.textContent = isFavorited ? '❤️' : '🤍';
+                                    if (isFavorited) {
+                                        favBtn.classList.add('active');
+                                    }
+                                }
+                            }).catch(err => {
+                                console.error('Error checking favorite:', err);
+                            });
+                        }
                     });
                     
                     categorySection.appendChild(grid);
                     container.appendChild(categorySection);
                 });
-                
 
             } catch (e) {
-                container.innerHTML = `<div class="card error">Erreur de chargement des annonces</div>`;
+                console.error('Error loading ads:', e);
+                container.innerHTML = `<div class="card error">Erreur de chargement des annonces: ${e.message}</div>`;
             }
         }
 
@@ -1874,6 +1903,12 @@
                 data.ads.forEach(ad => {
                     const card = document.createElement('div');
                     card.className = 'ad-card';
+                    
+                    // Check if ad is expired
+                    const isExpired = ad.expires_at && new Date(ad.expires_at) < new Date();
+                    const daysUntilExpiry = ad.expires_at ? Math.ceil((new Date(ad.expires_at) - new Date()) / (1000 * 60 * 60 * 24)) : null;
+                    const expiryDate = ad.expires_at ? new Date(ad.expires_at).toLocaleDateString('fr-FR') : null;
+                    
                     // Handle multi-images
                     let imageUrl = null;
                     if (ad.images && ad.images.length > 0) {
@@ -1882,18 +1917,31 @@
                         imageUrl = ad.image_url.startsWith('/') ? window.location.origin + ad.image_url : ad.image_url;
                     }
                     const imageHtml = imageUrl
-                        ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
+                        ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;${isExpired ? 'opacity:0.5;filter:grayscale(100%);' : ''}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
                         : `<div class="ad-image"><span>Pas d'image</span></div>`;
+                    
+                    // Expiration status
+                    let expirationStatus = '';
+                    if (isExpired) {
+                        expirationStatus = `<p style="color:#ef4444;font-weight:bold;margin:0.5rem 0;">⏰ Expirée le ${expiryDate}</p>`;
+                    } else if (daysUntilExpiry !== null && daysUntilExpiry <= 7) {
+                        expirationStatus = `<p style="color:#f59e0b;font-weight:bold;margin:0.5rem 0;">⏳ Expire dans ${daysUntilExpiry} jour${daysUntilExpiry > 1 ? 's' : ''} (${expiryDate})</p>`;
+                    } else if (expiryDate) {
+                        expirationStatus = `<p style="color:#10b981;margin:0.5rem 0;"><small>✓ Expire le ${expiryDate}</small></p>`;
+                    }
+                    
                     card.innerHTML = `
                         ${imageHtml}
                         <div class="ad-details">
-                            <h3>${escapeHtml(ad.title)}</h3>
+                            <h3>${escapeHtml(ad.title)}${isExpired ? ' <span style="color:#ef4444;font-size:0.9rem;">(Expirée)</span>' : ''}</h3>
                             <p>${escapeHtml((ad.description || '').substring(0, 100))}${(ad.description || '').length > 100 ? '...' : ''}</p>
                             <div class="ad-price">${ad.price ? `${ad.price} €` : 'Prix non précisé'}</div>
                             <p>Publiée le: ${new Date(ad.created_at).toLocaleDateString('fr-FR')}</p>
-                            <div style="display: flex; gap: 0.5rem; margin-top: 1rem;">
-                                <button class="btn btn-secondary" onclick="editAd(${ad.id})" style="flex: 1;">✏️ Modifier</button>
-                                <button class="btn btn-danger" onclick="deleteAd(${ad.id})" style="flex: 1;">🗑️ Supprimer</button>
+                            ${expirationStatus}
+                            <div style="display: flex; gap: 0.5rem; margin-top: 1rem; flex-wrap: wrap;">
+                                ${isExpired || (daysUntilExpiry !== null && daysUntilExpiry <= 14) ? `<button class="btn btn-primary" onclick="renewAd(${ad.id})" style="flex: 1; min-width: 120px;">🔄 Renouveler</button>` : ''}
+                                <button class="btn btn-secondary" onclick="editAd(${ad.id})" style="flex: 1; min-width: 100px;">✏️ Modifier</button>
+                                <button class="btn btn-danger" onclick="deleteAd(${ad.id})" style="flex: 1; min-width: 100px;">🗑️ Supprimer</button>
                             </div>
                         </div>
                     `;
@@ -2122,6 +2170,33 @@
                 loadUserAds();
             } catch (err) {
                 alert('Erreur lors de la suppression de l\'annonce');
+            }
+        }
+
+        // Renew ad (extend expiration)
+        async function renewAd(id) {
+            if (!confirm('Voulez-vous renouveler cette annonce pour 60 jours supplémentaires ?')) {
+                return;
+            }
+            try {
+                const response = await fetch(API_BASE + `/ads/${id}/renew`, {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${token}`,
+                        'Content-Type': 'application/json'
+                    }
+                });
+                
+                if (!response.ok) {
+                    const error = await response.json();
+                    throw new Error(error.error || 'Erreur lors du renouvellement');
+                }
+                
+                const data = await response.json();
+                alert('✅ ' + (data.message || 'Annonce renouvelée avec succès !'));
+                loadUserAds();
+            } catch (err) {
+                alert('❌ ' + err.message);
             }
         }
 
@@ -3017,11 +3092,20 @@
         // Update report status
         async function updateReportStatus(reportId, status) {
             try {
-                await api(`/reports/${reportId}`, {
+                const response = await api(`/reports/${reportId}`, {
                     method: 'PUT',
                     body: { status },
                     auth: true
                 });
+                
+                // Show success message
+                if (status === 'resolved' && response.adDeleted) {
+                    alert('✅ Signalement résolu et annonce supprimée avec succès');
+                } else if (status === 'resolved') {
+                    alert('✅ Signalement résolu avec succès');
+                } else if (status === 'rejected') {
+                    alert('✅ Signalement rejeté - l\'annonce reste en place');
+                }
                 
                 // Reload reports
                 loadReports();
@@ -3537,7 +3621,12 @@
                 data.ads.forEach(ad => {
                     const card = document.createElement('div');
                     card.className = 'ad-card';
+                    card.style.position = 'relative';
                     card.dataset.adId = ad.id;
+                    
+                    // Check if ad is expired
+                    const isExpired = ad.expires_at && new Date(ad.expires_at) < new Date();
+                    const daysUntilExpiry = ad.expires_at ? Math.ceil((new Date(ad.expires_at) - new Date()) / (1000 * 60 * 60 * 24)) : null;
                     
                     // Handle multi-images
                     let imageUrl = null;
@@ -3547,7 +3636,7 @@
                         imageUrl = ad.image_url.startsWith('/') ? window.location.origin + ad.image_url : ad.image_url;
                     }
                     const imageHtml = imageUrl
-                        ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
+                        ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;${isExpired ? 'opacity:0.5;filter:grayscale(100%);' : ''}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
                         : `<div class="ad-image"><span>Pas d'image</span></div>`;
                     
                     let locationText = ad.city || ad.location || 'Non spécifiée';
@@ -3555,10 +3644,19 @@
                         locationText = `${ad.postal_code} ${ad.city}`;
                     }
                     
+                    // Expiration badge
+                    let expirationBadge = '';
+                    if (isExpired) {
+                        expirationBadge = '<div style="position:absolute;top:10px;right:10px;background:#ef4444;color:white;padding:0.25rem 0.75rem;border-radius:20px;font-size:0.75rem;font-weight:bold;z-index:1;">⏰ Expirée</div>';
+                    } else if (daysUntilExpiry !== null && daysUntilExpiry <= 7) {
+                        expirationBadge = `<div style="position:absolute;top:10px;right:10px;background:#f59e0b;color:white;padding:0.25rem 0.75rem;border-radius:20px;font-size:0.75rem;font-weight:bold;z-index:1;">⏳ ${daysUntilExpiry}j restant${daysUntilExpiry > 1 ? 's' : ''}</div>`;
+                    }
+                    
                     card.innerHTML = `
+                        ${expirationBadge}
                         ${imageHtml}
-                        <div class="ad-details">
-                            <h3>${escapeHtml(ad.title)}</h3>
+                        <div class="ad-details"${isExpired ? ' style="opacity:0.7;"' : ''}>
+                            <h3>${escapeHtml(ad.title)}${isExpired ? ' <span style="color:#ef4444;font-size:0.9rem;">(Expirée)</span>' : ''}</h3>
                             <p>${escapeHtml((ad.description || '').substring(0, 100))}${(ad.description || '').length > 100 ? '...' : ''}</p>
                             <div class="ad-price">${ad.price ? `${ad.price} €` : 'Prix non précisé'}</div>
                             <p><small>📍 ${escapeHtml(locationText)}</small></p>
@@ -3665,7 +3763,12 @@
                 filteredAds.forEach(ad => {
                     const card = document.createElement('div');
                     card.className = 'ad-card';
+                    card.style.position = 'relative';
                     card.dataset.adId = ad.id;
+                    
+                    // Check if ad is expired
+                    const isExpired = ad.expires_at && new Date(ad.expires_at) < new Date();
+                    const daysUntilExpiry = ad.expires_at ? Math.ceil((new Date(ad.expires_at) - new Date()) / (1000 * 60 * 60 * 24)) : null;
                     
                     // Handle multi-images
                     let imageUrl = null;
@@ -3675,7 +3778,7 @@
                         imageUrl = ad.image_url.startsWith('/') ? window.location.origin + ad.image_url : ad.image_url;
                     }
                     const imageHtml = imageUrl
-                        ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
+                        ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(ad.title)}" style="width:100%;height:200px;object-fit:cover;${isExpired ? 'opacity:0.5;filter:grayscale(100%);' : ''}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"><div class="ad-image" style="display:none;"><span>Image non disponible</span></div>`
                         : `<div class="ad-image"><span>Pas d'image</span></div>`;
                     
                     let locationText = ad.city || ad.location || 'Non spécifiée';
@@ -3683,10 +3786,19 @@
                         locationText = `${ad.postal_code} ${ad.city}`;
                     }
                     
+                    // Expiration badge
+                    let expirationBadge = '';
+                    if (isExpired) {
+                        expirationBadge = '<div style="position:absolute;top:10px;right:10px;background:#ef4444;color:white;padding:0.25rem 0.75rem;border-radius:20px;font-size:0.75rem;font-weight:bold;z-index:1;">⏰ Expirée</div>';
+                    } else if (daysUntilExpiry !== null && daysUntilExpiry <= 7) {
+                        expirationBadge = `<div style="position:absolute;top:10px;right:10px;background:#f59e0b;color:white;padding:0.25rem 0.75rem;border-radius:20px;font-size:0.75rem;font-weight:bold;z-index:1;">⏳ ${daysUntilExpiry}j restant${daysUntilExpiry > 1 ? 's' : ''}</div>`;
+                    }
+                    
                     card.innerHTML = `
+                        ${expirationBadge}
                         ${imageHtml}
-                        <div class="ad-details">
-                            <h3>${escapeHtml(ad.title)}</h3>
+                        <div class="ad-details"${isExpired ? ' style="opacity:0.7;"' : ''}>
+                            <h3>${escapeHtml(ad.title)}${isExpired ? ' <span style="color:#ef4444;font-size:0.9rem;">(Expirée)</span>' : ''}</h3>
                             <p>${escapeHtml((ad.description || '').substring(0, 100))}${(ad.description || '').length > 100 ? '...' : ''}</p>
                             <div class="ad-price">${ad.price ? `${ad.price} €` : 'Prix non précisé'}</div>
                             <p><small>📍 ${escapeHtml(locationText)}</small></p>
